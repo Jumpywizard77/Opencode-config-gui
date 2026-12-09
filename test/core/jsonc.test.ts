@@ -140,6 +140,201 @@ describe("core/jsonc", () => {
     expect(message).not.toContain(malformed);
   });
 
+  describe("model-field ordering (capabilities must stay above variants)", () => {
+    // Field order per https://opencode.ai/docs/providers/ (Models table):
+    // ... capabilities | compatibility | variants | cost | limit ...
+    // opencode reads model fields in file order, so a `capabilities` block
+    // appended BELOW `variants` is silently ignored.
+    const MODEL_SAMPLE = `{
+  "$schema": "https://opencode.ai/config.json",
+  "providers": {
+    "Maya": {
+      "models": {
+        "m1": {
+          "name": "Model One",
+          "variants": [
+            { "id": "low", "settings": { "reasoningEffort": "low" } }
+          ],
+          "limit": {
+            "context": 200000
+          }
+        }
+      }
+    }
+  }
+}
+`;
+
+    const fieldOrder = (text: string): string[] =>
+      (text.match(/"(modelID|name|capabilities|variants|limit|cost|disabled|custom)"\s*:/g) ?? []).map(
+        (m) => m.replace(/["\s:]/g, "")
+      );
+
+    it("applyPathEdits_addCapabilitiesToModelWithVariants_shouldInsertCapabilitiesAboveVariants", () => {
+      const result = applyPathEdits(MODEL_SAMPLE, [
+        { path: ["providers", "Maya", "models", "m1", "capabilities", "tools"], value: true },
+      ]);
+
+      expect(fieldOrder(result)).toEqual(["name", "capabilities", "variants", "limit"]);
+
+      const { value, errors } = parseJsonc(result);
+      expect(errors).toEqual([]);
+      const model = (value as any).providers.Maya.models.m1;
+      expect(model.capabilities).toEqual({ tools: true });
+      expect(model.variants).toHaveLength(1);
+    });
+
+    it("applyPathEdits_addVariantsToModelWithCapabilitiesAndLimit_shouldPlaceVariantsBelowCapabilitiesAboveLimit", () => {
+      const input = `{
+  "providers": {
+    "Maya": {
+      "models": {
+        "m1": {
+          "capabilities": { "tools": true },
+          "limit": { "context": 1000 }
+        }
+      }
+    }
+  }
+}
+`;
+
+      const result = applyPathEdits(input, [
+        {
+          path: ["providers", "Maya", "models", "m1", "variants"],
+          value: [{ id: "high", settings: { reasoningEffort: "high" } }],
+        },
+      ]);
+
+      expect(fieldOrder(result)).toEqual(["capabilities", "variants", "limit"]);
+      expect(parseJsonc(result).errors).toEqual([]);
+    });
+
+    it("applyPathEdits_editMisorderedModel_shouldHealCapabilitiesBelowVariantsOnNextEdit", () => {
+      const broken = `{
+  "providers": {
+    "Maya": {
+      "models": {
+        "m1": {
+          "variants": [
+            { "id": "low", "settings": {} }
+          ],
+          // a comment on the capabilities line
+          "capabilities": { "tools": true }
+        }
+      }
+    }
+  }
+}
+`;
+
+      const result = applyPathEdits(broken, [
+        { path: ["providers", "Maya", "models", "m1", "name"], value: "Model One" },
+      ]);
+
+      expect(fieldOrder(result)).toEqual(["name", "capabilities", "variants"]);
+      expect(result).toContain("// a comment on the capabilities line");
+      const { value, errors } = parseJsonc(result);
+      expect(errors).toEqual([]);
+      const model = (value as any).providers.Maya.models.m1;
+      expect(model.capabilities).toEqual({ tools: true });
+      expect(model.name).toBe("Model One");
+    });
+
+    it("applyPathEdits_addCapabilitiesToModelWithUnknownKeys_shouldNeverMoveUnknownKeys", () => {
+      const input = `{
+  "providers": {
+    "Maya": {
+      "models": {
+        "m1": {
+          "name": "Model One",
+          "custom": "user extension",
+          "variants": [
+            { "id": "low", "settings": {} }
+          ]
+        }
+      }
+    }
+  }
+}
+`;
+
+      const result = applyPathEdits(input, [
+        { path: ["providers", "Maya", "models", "m1", "capabilities", "temperature"], value: true },
+      ]);
+
+      // `custom` is unknown to the docs table: it stays exactly where it was.
+      expect(fieldOrder(result)).toEqual(["name", "custom", "capabilities", "variants"]);
+      expect(parseJsonc(result).errors).toEqual([]);
+    });
+
+    it("applyPathEdits_addCapabilitiesInCrlfDocument_shouldKeepCrlfAndOrder", () => {
+      const input = [
+        "{",
+        '  "providers": {',
+        '    "Maya": {',
+        '      "models": {',
+        '        "m1": {',
+        '          "name": "Model One",',
+        '          "variants": [',
+        '            { "id": "low", "settings": {} }',
+        "          ]",
+        "        }",
+        "      }",
+        "    }",
+        "  }",
+        "}",
+        "",
+      ].join("\r\n");
+
+      const result = applyPathEdits(input, [
+        { path: ["providers", "Maya", "models", "m1", "capabilities", "tools"], value: true },
+      ]);
+
+      expect(fieldOrder(result)).toEqual(["name", "capabilities", "variants"]);
+      // No bare LF may be introduced outside CRLF pairs.
+      expect((result.match(/\n/g) ?? []).length).toBe((result.match(/\r\n/g) ?? []).length);
+      expect(parseJsonc(result).errors).toEqual([]);
+    });
+
+    it("applyPathEdits_editNonModelObject_shouldNotReorderAnything", () => {
+      const result = applyPathEdits(SAMPLE, [
+        { path: ["provider", "Maya", "settings", "timeout"], value: 5000 },
+      ]);
+
+      // settings keys keep their original order; timeout just appended.
+      expect(result).toContain('"apiKey": "sk-test-maya"');
+      expect(result.indexOf('"baseURL"')).toBeLessThan(result.indexOf('"apiKey"'));
+      expect(result.indexOf('"apiKey"')).toBeLessThan(result.indexOf('"timeout"'));
+    });
+
+    it("applyPathEdits_removeCapabilitiesFromModel_shouldLeaveRemainingFieldsUntouched", () => {
+      const input = `{
+  "providers": {
+    "Maya": {
+      "models": {
+        "m1": {
+          "capabilities": { "tools": true },
+          "variants": [
+            { "id": "low", "settings": {} }
+          ]
+        }
+      }
+    }
+  }
+}
+`;
+
+      const result = applyPathEdits(input, [
+        { path: ["providers", "Maya", "models", "m1", "capabilities"], value: undefined },
+      ]);
+
+      expect(result).not.toContain("capabilities");
+      expect(result).toContain('"variants"');
+      expect(parseJsonc(result).errors).toEqual([]);
+    });
+  });
+
   it("parseJsonc_withTrailingComma_returnsValueAndNoHardErrors", () => {
     const { value, errors } = parseJsonc(`{
   "list": [1, 2, 3,],
